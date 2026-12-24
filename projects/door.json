@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "id": "Door_PPOD",
+  "sections": {"3.3":"accuracy","3.6.3":"speed"},
   "root": "PPOD",
   "filters": [
     "doorpoweropenclose",
@@ -35,6 +36,36 @@
     "legend_width": 480
   },
   "views": {
+    "speed": {
+      "detector": "motion",
+      "signals": ["VfMCM_TarSpd_NULL","VfINP_IMUAgSpd_degps","VfHHM_AswHallPositionMCM_deg","VeSMM_DOPFcnStateOUP_enum"],
+      "state": "VeSMM_DOPFcnStateOUP_enum",
+      "position": "VfHHM_AswHallPositionMCM_deg",
+      "prior": [9,1], "start": 2, "via": [3], "end": [4,5], "blue": "entry",
+      "targets": [60,40,10], "tolerance": 3, "hold": 0.30, "max_gap": 0.05,
+      "max_start": 3, "max_drift": 1, "max_overshoot": 2,
+      "headings": ["PPOD车门电动{angle}°开门运行速度（时间）测试数据：({cond})","PPOD车门{angle}°电动开门运行速度（时间）测试数据：({cond})"],
+      "review_close_after": 4,
+      "reverse": {
+        "prior": [4,5], "start": 6, "via": [10], "end": [9],
+        "headings": ["PPOD车门电动{angle}°关门运行速度（时间）测试数据：({cond})","PPOD车门{angle}°电动关门运行速度（时间）测试数据：({cond})"]
+      },
+      "inclination": {
+        "signals": ["DemoPitch_deg","DemoRoll_deg"],
+        "directions": {"上坡":[-1,0],"下坡":[1,0],"左倾":[0,-1],"右倾":[0,1],"平地":[0,0]},
+        "degrees": {"0":0,"5":3,"10":5,"15":8,"20":11.3}, "tolerance": 1.2
+      },
+      "focus": {
+        "margin_fraction": 0.175, "min_margin": 0.24,
+        "paper_mm": [358,221], "legend_width": 355,
+        "colors": [11485184,2695627,29386,2589696], "line_widths": [2,2,1,1],
+        "axes": [
+          {"signals":{"VfMCM_TarSpd_NULL":1,"VfINP_IMUAgSpd_degps":50},"range":[-1650,2750],"reverse_range":[-2500,1500]},
+          {"signals":{"VfHHM_AswHallPositionMCM_deg":1},"range":[-0.19,4.7],"by_target":true},
+          {"signals":{"VeSMM_DOPFcnStateOUP_enum":1},"range":[-43,11]}
+        ]
+      }
+    },
     "accuracy": {
       "detector": "motion",
       "signals": [

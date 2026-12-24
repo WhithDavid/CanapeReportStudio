@@ -11,9 +11,11 @@ import batch_jobs as jobs
 import opening_plan as op
 import project_rules as rules
 import workflow as w
+import project_space as space
+import rule_store as store
 
 VERSION=(w.ROOT/'VERSION').read_text().strip()
-COMMANDS=('info','signals','events','analyze','plan','status','prepare','export','verify','approve','insert')
+COMMANDS=('info','init','split','sample','record','brief','scan','run','sync','queue','signals','events','analyze','plan','status','prepare','export','verify','approve','insert')
 
 
 class Parser(argparse.ArgumentParser):
@@ -26,6 +28,49 @@ def parser():
     sub=root.add_subparsers(dest='cmd',required=True)
     for name in COMMANDS:
         p=sub.add_parser(name,allow_abbrev=False)
+        if name in ('init','split','sample','record','brief','sync','scan','run'):
+            p.add_argument('--space',required=True,type=Path)
+        if name=='sample':
+            p.add_argument('--view',required=True)
+            p.add_argument('--note',required=True)
+            src=p.add_mutually_exclusive_group(required=True)
+            src.add_argument('--reference',type=Path)
+            src.add_argument('--plan',type=Path)
+            p.add_argument('--id',type=int)
+            p.add_argument('--confirmed',action='store_true')
+        if name=='brief':
+            view=p.add_mutually_exclusive_group()
+            view.add_argument('--section')
+            view.add_argument('--view')
+        if name=='run':
+            view=p.add_mutually_exclusive_group(required=True)
+            view.add_argument('--section')
+            view.add_argument('--view')
+            p.add_argument('--temperature',type=int,required=True)
+            p.add_argument('--direction',required=True)
+            p.add_argument('--grade',type=int)
+            p.add_argument('--every',type=int,default=10)
+            p.add_argument('--project',type=Path)
+            p.add_argument('--execute',action='store_true')
+            p.add_argument('--white-preview',action='store_true')
+            p.add_argument('--out',type=Path)
+            p.add_argument('--word-check',action='store_true')
+            p.set_defaults(limit=3)
+        if name=='init':
+            p.add_argument('--config',type=Path,required=True)
+            p.add_argument('--root',type=Path,required=True)
+            p.add_argument('--report',type=Path)
+        if name=='record':
+            p.add_argument('--kind',choices=space.FILES,required=True)
+            p.add_argument('--text',required=True)
+        if name=='sync':
+            p.add_argument('--view',required=True)
+            p.add_argument('--file',type=Path)
+            p.add_argument('--input',type=Path)
+            p.add_argument('--white-preview',action='store_true')
+        if name=='queue':
+            p.add_argument('--plan',type=Path,required=True)
+            p.add_argument('--every',type=int,default=10)
         if name in ('signals','events','analyze'):
             p.add_argument('--file',type=Path,required=True)
         if name=='signals':
@@ -129,10 +174,28 @@ def dispatch(a):
     if a.cmd=='info':
         return dict(version=VERSION,profiles={p.stem:list(w.read_json(p)['views'])
                     for p in (w.ROOT/'projects').glob('*.json')},commands=COMMANDS)
+    if a.cmd=='init':
+        return space.init(a.space.resolve(),a.config,a.root,a.report)
+    if a.cmd=='split':
+        return store.split(a.space)
+    if a.cmd=='sample':
+        return space.sample(a.space.resolve(),a.view,a.note,a.reference,a.plan,a.id,a.confirmed)
+    if a.cmd=='record':
+        return space.note(a.space.resolve(),a.kind,a.text)
+    if a.cmd=='brief':
+        return space.brief(a.space.resolve(),a.limit,a.view,a.section)
+    if a.cmd in ('scan','run'):
+        import pipeline
+        if a.cmd=='scan':
+            return pipeline.scan(a.space.resolve(),a.limit,a.offset)
+        return pipeline.run(a)
+    if a.cmd=='sync':
+        plan,stats=space.sync(a.space.resolve(),a.view,a.file,a.white_preview,a.input)
+        return dict(**summary(plan,jobs.read(plan)),**stats,white_preview=a.white_preview)
     if a.cmd in ('signals','events','analyze'):
         return query(a)
     if a.cmd=='plan':
-        cfg=w.read_json(a.config)
+        cfg=store.load(a.config,a.view)
         rule=rules.validate(cfg,a.view)
         if a.file:
             if a.input or rule['detector']!='motion':
@@ -146,6 +209,12 @@ def dispatch(a):
     plan=a.plan.resolve()
     data=jobs.read(plan)
     rows=data['rows']
+    if data.get('managed') and a.cmd not in ('status','verify'):
+        space.current(plan,data)
+    if a.cmd=='queue':
+        if a.every<1:
+            raise ValueError('抽样间隔必须为正数')
+        return {**summary(plan,data),**page(space.queue(plan,data,a.every),a)}
     indices=list(range(len(rows)))
     if getattr(a,'ids',None) is not None:
         indices=list(dict.fromkeys(int(v)-1 for v in a.ids.split(',')))
@@ -157,7 +226,7 @@ def dispatch(a):
             row=rows[i]
             if a.issues and not (row.get('issue') or row['status'] in (jobs.FAILED,jobs.RUN,jobs.CHECK)):
                 continue
-            item={k:row[k] for k in ('cond','angle','status','t1','t2','stable_deg','issue','detail') if k in row}
+            item={k:row[k] for k in ('cond','direction','angle','status','t1','t2','stable_deg','issue','detail') if k in row}
             if row.get('image'):item['image']=str(jobs.picture(plan,row))
             items.append(dict(id=i+1,**item))
         return {**summary(plan,data),**page(items,a)}
@@ -173,6 +242,7 @@ def dispatch(a):
                 jobs.images.check_picture(jobs.picture(plan,row),None,row)
             except Exception as exc:
                 issues.append(dict(id=i+1,reason=str(exc)))
+        space.log_issues(plan,data,a.cmd,issues)
         return dict(checked=len(indices),passed=len(indices)-len(issues),issues=page(issues,a),ok=not issues)
     if a.cmd=='approve':
         if any(rows[i]['status']!=jobs.REVIEW for i in indices):
@@ -191,24 +261,33 @@ def dispatch(a):
                     (jobs.REVIEW,jobs.DONE,jobs.FILLED) for i in indices))
     prepared=[]
     failures=[]
+    cache={}
     for i in indices:
         try:
-            manifest=jobs.prepare(plan,data,i,project)
+            manifest=jobs.prepare(plan,data,i,project,cache)
             prepared.append(dict(id=i+1,manifest=str(manifest)))
         except Exception as err:
             failures.append(dict(id=i+1,reason=str(err)))
+    space.log_issues(plan,data,a.cmd,failures)
     return dict(executed=False,ok=not failures,prepared=page(prepared,a),issues=page(failures,a))
 
 
 def main(argv=None):
+    args=None
     try:
         args=parser().parse_args(argv)
         with contextlib.redirect_stdout(io.StringIO()):
             result=dispatch(args)
+            space.audit(args,result)
         payload=dict(ok=True,command=args.cmd)
         payload.update(result)
         line=json.dumps(payload,ensure_ascii=False,allow_nan=False)
     except Exception as exc:
+        if args:
+            try:
+                space.audit(args,dict(error=str(exc)))
+            except Exception as audit_error:
+                exc=ValueError(f'{exc}；记录失败：{audit_error}')
         print(json.dumps(dict(ok=False,error=str(exc),type=type(exc).__name__),ensure_ascii=False))
         return 2
     print(line)

@@ -7,6 +7,7 @@ import workflow as w
 import opening_plan as op
 import batch_images as images
 import project_rules as rules
+import framing
 
 READY='待生成'
 REVIEW='待看图'
@@ -23,18 +24,29 @@ def new_batch(parent,root,view,display,source_plan=None,progress=lambda text:Non
     return save_batch(parent,rows,view,display,cfg)
 
 
-def save_batch(parent,rows,view,display,cfg):
+def save_batch(parent,rows,view,display,cfg,*,managed=None,white=False):
     rule=cfg['views'][view]
+    if 'focus' in rule:
+        display={**display,**framing.style(rule['focus'])}
     for row in rows:
         row['status'] = BLOCKED if row.get('issue') else READY
         row['ratio'] = display['paper_mm'][0]/display['paper_mm'][1]
         if not row.get('issue'):
-            row['headings']=rules.titles(rule,row['cond'],row['angle'])
+            row['headings']=rules.titles(rules.variant(rule,row),row['cond'],row['angle'])
+        if white:
+            row['white_preview']=True
+        if 'colors' in display:
+            row['colors']=display['colors']
+        if managed:
+            row['spec']=managed['spec']
     directory = Path(parent)/(cfg['id']+'_'+view+'_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:6])
     directory.mkdir(parents=True)
     (directory/'images').mkdir()
     plan = directory/'plan.json'
-    w.save_json(plan,dict(version=2,recipe=cfg,view=view,display=display,rows=rows))
+    data=dict(version=2,recipe=cfg,view=view,display=display,rows=rows)
+    if managed:
+        data['managed']=managed
+    w.save_json(plan,data)
     return plan
 
 
@@ -46,8 +58,11 @@ def read(plan):
         rule=rules.validate(data['recipe'],data['view'])
         for row in data['rows']:
             if not row.get('issue') and (row['view']!=data['view'] or
-                    row['headings']!=rules.titles(rule,row['cond'],row['angle'])):
+                    row['headings']!=rules.titles(rules.variant(rule,row),row['cond'],row['angle'])):
                 raise ValueError('清单的视图或标题已被改动')
+    if data.get('managed'):
+        import project_space
+        project_space.validate_plan(plan,data)
     return data
 
 
@@ -65,15 +80,22 @@ def valid(plan,row):
             and w.fingerprint(path)==row['image_sha'] and w.fingerprint(source)==row['sha256'])
 
 
-def prepare(plan,data,index,project):
+def prepare(plan,data,index,project,cache=None):
     row = data['rows'][index]
+    if row.get('issue'):
+        raise ValueError(row['issue'])
     source = Path(row['file']).resolve()
     cfg=data.get('recipe',rules.DEFAULT)
     rule=rules.validate(cfg,row['view'])
-    if row.get('issue'):
-        raise ValueError('来源或工况不符')
+    loaded=None
     if rule['detector']=='intervals':
         actual=rules.interval(source,row['view'],row,cfg)
+    elif cache is not None and data.get('managed'):
+        if cache.get('source')!=source or 'rows' not in cache:
+            cache.clear()  # At most one decoded file in memory per command.
+            cache['rows']=op.inspect(source,row['view'],cfg=cfg,loaded=cache)
+        loaded=cache
+        actual=next(r for r in cache['rows'] if (r['angle'],r.get('direction'))==(row['angle'],row.get('direction')))
     else:
         actual = op.inspect(source,row['view'],[row],cfg)[0]
     if actual.get('issue') or any(actual[k]!=row[k] for k in actual):
@@ -81,7 +103,9 @@ def prepare(plan,data,index,project):
     folder = plan.parent/f'task_{index:03d}'
     output = folder/'native'
     manifest = output/'manifest.json'
-    display = dict(data['display'],signals=row['signals'],hide_title=True,require_black_background=True)
+    display = dict(data['display'],signals=row['signals'],hide_title=True,require_black_background=not row.get('white_preview'))
+    if 'focus' in rule:
+        display.update(axis_mode='fixed',ranges=actual['framing']['ranges'])
     if display['axis_mode']=='fixed':
         ranges=display['ranges']
         display['ranges']={name:ranges.get(name,ranges.get(base,ranges.get(base+'._Copy1')))
@@ -98,11 +122,12 @@ def prepare(plan,data,index,project):
             raise ValueError('准备不完整，需新建批次')
         folder.mkdir(exist_ok=True)
         w.save_json(folder/'case.json',case)
-        w.prepare_case(folder/'case.json',output)
+        w.prepare_case(folder/'case.json',output,loaded=loaded)
     if w.read_json(output/'case_snapshot.json')!=case:
         raise ValueError('工程、桥接程序或配置已变化，请使用原设置或新建批次')
     m = w.read_json(manifest)
     if (m['project']!=str(project) or m['probe']!=case['probe'] or len(m['jobs'])!=1 or
+            m['jobs'][0]['source_sha256']!=row['sha256'] or
             m['jobs'][0]['mf4']!=str(source) or m['jobs'][0]['segment']!=segment or
             Path(m['jobs'][0]['cna'])!=output/(task_id+'__open')/'display.cna' or
             m['jobs'][0]['title']!='REPORT_'+w.identifier(m['run_id'])+'_1' or
@@ -112,6 +137,20 @@ def prepare(plan,data,index,project):
 
 
 def export(plan,project,selected,progress=lambda i,r:None,cancel=lambda:False):
+    data=read(plan)
+    if data.get('managed'):
+        import project_space
+        project_space.current(plan,data)
+    if data.get('managed') or 'focus' in data.get('recipe',{}).get('views',{}).get(data.get('view'),{}):
+        verified=any(r['status'] in (DONE,FILLED) and r.get('review_key')==review_key(r)
+                     and valid(plan,r) for r in data['rows'])
+        if not verified:
+            pending=[i for i,r in enumerate(data['rows']) if r['status']==REVIEW]
+            new=[i for i,r in enumerate(data['rows']) if not r.get('issue') and (not selected or i in selected)]
+            if pending or len(new)!=1:
+                raise ValueError('新规范请先单独导出一张，审核通过后再批量执行')
+        if any(r['status'] in (RUN,CHECK) for r in data['rows']):
+            raise ValueError('存在未确认的上次执行，请先核查日志')
     with w.export_session() as session:
         return _export(plan,project,selected,progress,cancel,session)
 
@@ -120,9 +159,13 @@ def _export(plan,project,selected,progress,cancel,session):
     if not project or not Path(project).is_dir():
         raise ValueError('请先在工况与图片配置中选择 CANape 工程')
     data = read(plan)
+    cache={}
     def status(state,detail=''):
         row.update(status=state,detail=detail)
         w.save_json(plan,data)
+        if state==FAILED and data.get('managed'):
+            import project_space
+            project_space.note(project_space.location(plan),'issue',f'export {plan.parent.name} #{i+1} {detail}')
         progress(i,dict(row))
     for i,row in enumerate(data['rows']):
         if cancel():
@@ -137,7 +180,7 @@ def _export(plan,project,selected,progress,cancel,session):
                 continue
             retry = row['status']==FAILED
             status(RUN)
-            manifest = prepare(plan,data,i,Path(project).resolve())
+            manifest = prepare(plan,data,i,Path(project).resolve(),cache)
             try:
                 w.run_case(manifest,repeat=retry,session=session)
             except RuntimeError:
@@ -152,6 +195,8 @@ def _export(plan,project,selected,progress,cancel,session):
             import re
             prefix=data.get('recipe',rules.DEFAULT)['id']
             label=re.sub(r'[^\w%℃°.-]','_',f"{row['cond']}_{row['angle']}")[:70]
+            if 'direction' in row:
+                label+='_'+row['direction']
             name = f"{prefix}_{label}_{uuid.uuid4().hex[:6]}.png"
             target = plan.parent/'images'/name
             info = images.check_picture(Path(item['image']),target,row)
@@ -172,16 +217,20 @@ def _export(plan,project,selected,progress,cancel,session):
 
 
 def review_key(row):
-    return [row[k] for k in ('view','cond','angle','file','sha256','signals','t1','t2','headings','segment') if k in row and (k!='segment' or 'headings' in row)]
+    return [row[k] for k in ('view','cond','angle','file','sha256','signals','t1','t2','headings','segment','direction','framing','white_preview','spec','colors') if k in row and (k!='segment' or 'headings' in row)]
 
 
 def approve(plan,indices):
     data = read(plan)
+    if data.get('managed'):
+        import project_space
+        project_space.current(plan,data)
     for i in indices:
         row = data['rows'][i]
         if row['status']==REVIEW and not row.get('issue'):
             if row.get('review_key')!=review_key(row) or not valid(plan,row):
                 raise ValueError('图片或 MF4 有变化，不能确认')
+            images.check_picture(picture(plan,row),None,row)
             row.update(status=DONE,detail='')
     w.save_json(plan,data)
     return data
@@ -189,6 +238,12 @@ def approve(plan,indices):
 
 def insert(plan,source,target):
     data = read(plan)
+    if data.get('managed'):
+        import project_space
+        project_space.current(plan,data)
+        project=w.read_json(project_space.location(plan)/'project.json')
+        if project.get('report') and (Path(source).resolve()!=Path(project['report']) or w.fingerprint(Path(source))!=project['report_sha']):
+            raise ValueError('报告路径或内容变化，请核对模板')
     entries = []
     for i,row in enumerate(data['rows']):
         if row['status'] in (DONE,FILLED) and not row.get('issue'):

@@ -53,6 +53,10 @@ def validate_profile(profile):
     if not names or any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
         raise ValueError('Signal list must be nonempty and unique')
     mode = profile.get('axis_mode', 'common')
+    for key,low,high in (('colors',0,0xffffff),('line_widths',1,6)):
+        if key in profile and (not isinstance(profile[key],list) or len(profile[key])!=len(names)
+                or any(type(v) is not int or not low<=v<=high for v in profile[key])):
+            raise ValueError('请按信号顺序设置 '+key)
     if mode not in ('common', 'fit_above', 'fixed'):
         raise ValueError('未知导出轴模式')
     if mode == 'fixed':
@@ -147,7 +151,10 @@ def native_config(source, names, title, layout, segment, profile, limits, target
         cfg[f'MDF_OBJECT_{i}'] = {**base, 'ChannelName': name, 'OrginalFileName': str(source), 'FileID': 'FILE1'}
         palette=[65280,255,65535,16776960,16711935,33023,16744448,16777215,
                  32768,128,32896,8421376,8388736,16512,8388608,8454143]
-        cfg[f'MDF_OBJECT_{i}_DISPLAY_1'] = {**display, 'Color':str(palette[(i-1)%len(palette)]), 'Index': str(len(names)-i),
+        if 'line_widths' in profile:
+            display={**display,'LineWidth':str(profile['line_widths'][i-1])}
+        color=profile['colors'][i-1] if 'colors' in profile else palette[(i-1)%len(palette)]
+        cfg[f'MDF_OBJECT_{i}_DISPLAY_1'] = {**display, 'Color':str(color), 'Index': str(len(names)-i),
             'StoredFocused': str(int(i==1)), 'YMin': str(lo), 'YMax': str(hi),
             'YMinHome': str(lo), 'YMaxHome': str(hi)}
     printing = configparser.RawConfigParser(interpolation=None)
@@ -167,7 +174,7 @@ def native_config(source, names, title, layout, segment, profile, limits, target
         cfg.write(stream, space_around_delimiters=False)
 
 
-def prepare_case(case_path, output):
+def prepare_case(case_path, output, *, loaded=None):
     from asammdf import MDF
     case = read_json(case_path)
     profiles = read_json(ROOT/'profiles.json')
@@ -217,8 +224,9 @@ def prepare_case(case_path, output):
         digest = fingerprint(source)
         if not job['segments']:
             raise ValueError('No segments')
-        with MDF(source) as mdf:
-            signal_cache = {}
+        reuse = loaded and loaded['source']==source and loaded['digest']==digest
+        with (nullcontext(None) if reuse else MDF(source)) as mdf:
+            signal_cache = loaded['signals'] if reuse else {}
             for segment in job['segments']:
                 key = identifier(job['id'])+'__'+identifier(segment['id'])
                 if key in seen:
@@ -279,6 +287,12 @@ def make_script(job, attempt, initialize, token):
     cursor = float(job['segment']['cursor'])
     second = job['segment'].get('difference')
     body += check('SetGlobalCursorMode(2)' if second is not None else 'SetGlobalCursorMode(1)')
+    if second is not None and 'seek' in job['segment']:
+        anchor=float(job['segment']['seek'])
+        if not math.isfinite(anchor) or anchor<0:
+            raise ValueError('无效定位点')
+        for pos in (anchor,round((cursor+float(second))/2,9)):
+            body += check(f'SetGlobalCursor({pos})')+'Sleep(180);\n'
     body += check(f'SetGlobalCursor({cursor})')
     if second is not None:
         body += check(f'SetDifferenceCursor({float(second)},1)')

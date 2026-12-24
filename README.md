@@ -1,8 +1,10 @@
 # CANape Report Studio
 
-Windows 离线 MF4 波形预览、选段与 CANape 原生出图助手。v0.3.1 源码发行版。
+Windows 离线 MF4 波形预览、选段与 CANape 原生出图助手。v0.4.2。
 
-从 [Releases](https://github.com/WhithDavid/CanapeReportStudio/releases) 下载 source-setup.zip，解压后运行 Setup.cmd。包内提供通用车门及台架示例，需按自己的信号与测试要求配置。
+**升级提示**：旧版单文件规则仍可使用。请保留原项目空间，勿用示例覆盖本地规则。首次使用 [车门示例](projects/door.json) 的 speed 功能前，将 DemoPitch_deg、DemoRoll_deg 映射到项目实际通道，核对方向、倍率、目标及判据。示例值不是验收标准。
+
+新项目先用 [CLI 项目空间](CLI.md) 固化规则，旧项目从 brief / run 继续。按工况筛选、首图审核、增量复用、故障记录及速度特写走 CLI。默认不打开 Word。workspaces/ 为本机项目资料，不发布。
 
 [使用手册](USER_GUIDE.md) · [开发手册](DEVELOPMENT.md) · [CLI 参考](CLI.md) · [版本与验证记录](CHANGELOG.md) · [常见问题](ISSUES.md)
 

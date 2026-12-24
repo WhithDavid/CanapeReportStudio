@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import re
 import workflow as w
+import framing
 
 DEFAULT = w.read_json(w.ROOT/'projects/door.json')
 
@@ -31,6 +32,15 @@ def validate(cfg,view):
         if not math.isfinite(val) or val<0:
             raise ValueError('窗口留白应为非负秒数')
     if rule['detector']=='motion':
+        if 'focus' in rule:
+            framing.validate(rule)
+        if 'reverse' in rule:
+            reverse=rule['reverse']
+            if set(reverse)!={'prior','start','via','end','headings'}:
+                raise ValueError('反向动作需要 prior/start/via/end/headings')
+            combo={**rule,**reverse}
+            del combo['reverse']
+            validate({**cfg,'views':{view:combo}},view)
         if rule['state'] not in names or rule['position'] not in names or rule['blue'] not in ('previous','entry'):
             raise ValueError('motion 需要状态、位置和蓝游标规则')
         for key in ('prior','via','end','targets'):
@@ -44,6 +54,10 @@ def validate(cfg,view):
                 raise ValueError('检测参数无效：'+k)
     titles(rule,'test',1)
     return rule
+
+
+def variant(rule,row):
+    return {**rule,**rule['reverse']} if row.get('direction')=='close' else rule
 
 
 def titles(rule,cond,angle):

@@ -1,4 +1,12 @@
-# 开发手册 · CANape Report Studio v0.3.1
+# 开发手册 · CANape Report Studio v0.4.2
+
+rule_store.py 负责旧单文件和拆分配置的读写。catalog 只查索引；按功能用 read(space, view) 加载并合并 motion_defaults，功能值优先。无关功能不参与当前规则摘要。projects/ 中的单文件是导入模板，不是已创建项目的运行配置。样图索引独立于批次审核；修改规则后通过 brief 识别过期样图。
+
+- pipeline.py 用目录索引限定空间与工况，复用 sync、export、queue 和 insert。sections 仅负责映射，不参与单视图签名。自动导出不等于自动批准。word_check.py 仅按需在独立子进程调用 tools/CheckLayout.ps1，异常保留新稿。按分支测试，不在自动化测试中调用真实 Word 或 CANape。
+
+- project_space.py 管项目、动作索引、批次指针、审核队列、历史。不要并发写同一空间。改解析器语义需更新 ENGINE 并验证旧计划兼容性。brief 和 status 是恢复入口。
+- opening_plan.py 复用同一组信号找正反向动作，framing.py 计算时间窗、倾角和显示范围。显示轴组同步放大，绝不重采样或修改源文件。prepare 单次命令最多缓存最近一份解码结果。
+- 新能力应进通用模块和测试，项目差异放本地 common.json 及 rules/ 对应文件。运行 python -m unittest discover 和 python -m unittest discover -s ReportStudio。test_project_space.py 使用合成文件和模拟桥接，不接实机。
 
 原则：项目差异写进 JSON，通用能力写进共享模块。AI 通过 [CLI](CLI.md) 调用，GUI 负责预览、选段和人工复核。不要给新项目复制一套导出脚本。
 
@@ -34,7 +42,7 @@
 
 ## 离线测试和发布
 
-在开发版根目录安装依赖后，用同一个 Python 环境运行：
+在源码根目录安装依赖后，用同一个 Python 环境运行：
 
 ```powershell
 .\studio.cmd info

@@ -4,6 +4,7 @@ from collections import defaultdict
 import math
 import re
 import workflow as w
+import framing
 
 import project_rules as rules
 from project_rules import DEFAULT
@@ -44,30 +45,32 @@ def window(t1,t2,lo,hi,cfg=DEFAULT):
 
 
 def channels(mdf, view,cfg=DEFAULT):
+    return {key:resolve_signal(mdf,key,cfg) for key in cfg['views'][view]['signals']}
+
+
+def resolve_signal(mdf,key,cfg):
     import numpy as np
-    result = {}
-    for key in cfg['views'][view]['signals']:
-        for suffix in cfg['suffixes']:
-            name=key+suffix
-            matches = mdf.whereis(name)
-            if len(matches)>1:
-                raise ValueError('通道重名：'+name)
-            if matches:
-                break
-        else:
-            raise ValueError('缺少信号：'+key)
+    for suffix in cfg['suffixes']:
+        name=key+suffix
+        matches = mdf.whereis(name)
+        if len(matches)>1:
+            raise ValueError('通道重名：'+name)
+        if not matches:
+            continue
         g,i = matches[0]
         sig = mdf.get(group=g,index=i,raw=True).physical(ignore_value2text_conversions=True)
         if (len(sig.timestamps)<2 or not np.all(np.isfinite(sig.timestamps))
                 or np.any(np.diff(sig.timestamps)<=0) or sig.samples.dtype.kind not in 'biuf'):
             raise ValueError('时间轴或信号无效：'+name)
-        result[key] = (name,sig)
-    return result
+        return name,sig
+    raise ValueError('缺少信号：'+key)
 
 
-def events(data, view,cfg=DEFAULT):
+def events(data, view,cfg=DEFAULT,reverse=False):
     import numpy as np
     rule=cfg['views'][view]
+    if reverse:
+        rule=rules.variant(rule,{'direction':'close'})
     duration,gap=rule['hold'],rule['max_gap']
     s,a = data[rule['state']][1],data[rule['position']][1]
     st,t = s.samples,s.timestamps
@@ -85,13 +88,16 @@ def events(data, view,cfg=DEFAULT):
             continue
         t1 = float(t[i-1 if rule['blue']=='previous' else i])
         t2 = float(t[cuts[j]])
-        if t1<lo or t2+duration>hi or (cuts[j+1]<len(t) and t[cuts[j+1]]<t2+duration):
+        left_time,right_time=(t1-duration,t2) if reverse else (t1,t2+duration)
+        if left_time<lo or right_time>hi or (cuts[j+1]<len(t) and t[cuts[j+1]]<right_time):
+            continue
+        if reverse and t[cuts[k-1]]>left_time:
             continue
         def clean(sig):
-            left = max(0,np.searchsorted(sig.timestamps,t1,'right')-1)
-            right = np.searchsorted(sig.timestamps,t2+duration,'right')
+            left = max(0,np.searchsorted(sig.timestamps,left_time,'right')-1)
+            right = np.searchsorted(sig.timestamps,right_time,'right')
             ts = sig.timestamps[left:right]
-            return (len(ts)>1 and ts[0]<=t1 and ts[-1]>=t2+duration-gap and
+            return (len(ts)>1 and ts[0]<=left_time and ts[-1]>=right_time-gap and
                     np.max(np.diff(ts))<gap and np.isfinite(sig.samples[left:right]).all() and
                     (sig.invalidation_bits is None or not np.any(sig.invalidation_bits[left:right])))
         if not all(clean(sig) for _,sig in data.values()):
@@ -100,42 +106,64 @@ def events(data, view,cfg=DEFAULT):
         y = a.samples.astype(float)
         begin,finish = np.searchsorted(ts,[t1,t2],'right')-1
         at_end = float(y[finish])
-        hold = y[finish+1:np.searchsorted(ts,t2+duration,'right')]
-        if not len(hold) or abs(y[begin])>rule['max_start'] or np.ptp(hold)>rule['max_drift'] or np.max(y[begin:finish+1])>at_end+rule['max_overshoot']:
+        hold = (y[ts.searchsorted(left_time):ts.searchsorted(t1)] if reverse
+                else y[finish+1:np.searchsorted(ts,right_time,'right')])
+        near,far = (at_end,float(y[begin])) if reverse else (y[begin],at_end)
+        if not len(hold) or abs(near)>rule['max_start'] or np.ptp(hold)>rule['max_drift'] or np.max(y[begin:finish+1])>far+rule['max_overshoot']:
             continue
         stable = float(np.median(hold))
         target = min(rule['targets'],key=lambda v:abs(v-stable))
-        yield dict(angle=target,t1=t1,t2=t2,end_deg=at_end,stable_deg=stable,
-                   end_state=int(st[cuts[j]]),segment=window(t1,t2,lo,hi,cfg))
+        seg=framing.focus(t1,t2,lo,hi,rule['focus']) if 'focus' in rule else window(t1,t2,lo,hi,cfg)
+        motion=dict(angle=target,t1=t1,t2=t2,end_deg=at_end,stable_deg=stable,
+                    end_state=int(st[cuts[j]]),segment=seg)
+        if 'reverse' in rule:
+            motion.update(direction='close' if reverse else 'open',start_deg=float(y[begin]))
+        yield motion
 
 
-def inspect(path,view,requests=None,cfg=DEFAULT):
+def inspect(path,view,requests=None,cfg=DEFAULT,*,loaded=None):
     from asammdf import MDF
+    path=Path(path)
     rule=cfg['views'][view]
     cond = condition(path,cfg)
     digest = w.fingerprint(path)
     with MDF(path) as mdf:
         data = channels(mdf,view,cfg)
+        measured=framing.inclination(mdf,cond,cfg,rule) if 'inclination' in rule else None
         motions = list(events(data,view,cfg))
+        if 'reverse' in rule:
+            motions.extend(events(data,view,cfg,True))
+        if loaded is not None:
+            loaded.update(source=path.resolve(),digest=digest,signals=dict(data.values()))
     rows = []
-    for req in requests if requests is not None else [{'angle':n} for n in rule['targets']]:
+    directions=['open','close'] if 'reverse' in rule else [None]
+    for req in requests if requests is not None else [dict(angle=n,direction=d) for d in directions for n in rule['targets']]:
         angle = req['angle']
         row = dict(file=str(path),cond=cond,angle=angle,view=view,sha256=digest,
                    signals=[name for name,_ in data.values()])
         rows.append(row)
-        matches = [m for m in motions if m['angle']==angle]
+        if 'reverse' in rule:
+            row['direction']=req['direction']
+        if measured:
+            row['inclination']=measured
+        matches = [m for m in motions if m['angle']==angle and m.get('direction')==row.get('direction')]
         if requests is not None:
             matches = [m for m in matches if all(abs(m[key]-float(req[key]))<=.001 for key in ('t1','t2'))]
         if not matches:
             row['issue']='缺完整动作或游标与实测不符'
             continue
         row.update(matches[-1])
-        if any(abs(row[k]-angle)>rule['tolerance'] for k in ('end_deg','stable_deg')):
-            row['issue']=f"终点或停稳角度超出 ±{rule['tolerance']}°"
+        boundary='start_deg' if row.get('direction')=='close' else 'end_deg'
+        if row.get('direction')=='close' and row['t2']-row['t1']>rule.get('review_close_after',math.inf):
+            row['issue']='关门时间超限，需核对到位时刻和状态滞后'
+        elif any(abs(row[k]-angle)>rule['tolerance'] for k in (boundary,'stable_deg')):
+            row['issue']=f"动作边界或停稳角度超出 ±{rule['tolerance']}°"
+        elif 'focus' in rule:
+            row['framing']=framing.fit(data,row,rule['focus'])
     return rows
 
 
-def create(root,view,source_plan=None,progress=lambda text:None,cfg=DEFAULT):
+def create(root,view,source_plan=None,progress=lambda text:None,cfg=DEFAULT,loader=None,paths=None):
     root = Path(root).resolve()
     rule=rules.validate(cfg,view)
     door=cfg['root'].lower()
@@ -167,14 +195,14 @@ def create(root,view,source_plan=None,progress=lambda text:None,cfg=DEFAULT):
             except (ValueError,KeyError,TypeError) as exc:
                 rows.append(dict(cond=it.get('cond','?'),angle=it.get('angle','?'),file=str(it.get('file','')),issue=str(exc)))
     else:
-        for p in sorted(root.rglob('*.mf4')):
+        for p in sorted(root.rglob('*.mf4') if paths is None else paths):
             if any(word.lower() in p.name.lower() for word in cfg['filters']) and p.resolve().is_relative_to(root):
                 groups[p.resolve()] = None
     seen = {}
     for i,(path,requests) in enumerate(groups.items(),1):
         progress(f'解析 {i}/{len(groups)} · {path.name}')
         try:
-            found = inspect(path,view,requests,cfg)
+            found = loader(path) if loader else inspect(path,view,requests,cfg)
             if not found:
                 continue
             identity = (found[0]['cond'],found[0]['sha256'])
@@ -195,10 +223,10 @@ def deduplicate(rows):
     for row in rows:
         if 'sha256' in row:
             by_hash[row['sha256']].add(row['cond'])
-            by_target[row['cond'],row['angle']].append(row)
+            by_target[row['cond'],row['angle'],row.get('direction')].append(row)
     for row in rows:
         if 'sha256' in row and len(by_hash[row['sha256']])>1:
             row['issue']='不同工况使用同一文件内容'
-        elif not row.get('issue') and len(by_target[row['cond'],row['angle']])>1:
+        elif not row.get('issue') and len(by_target[row['cond'],row['angle'],row.get('direction')])>1:
             row['issue']='同一工况角度存在多个来源，请核对'
     return rows

@@ -3,6 +3,7 @@ deps/
 __pycache__/
 *.pyc
 runs/
+workspaces/
 logs/
 presets/
 tools/bin/
