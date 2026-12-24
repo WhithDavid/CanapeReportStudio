@@ -1,0 +1,3 @@
+interface:
+  display_name: "CANape Report Studio"
+  short_description: "Inspect MF4 runs and build CANape report drafts via CLI"

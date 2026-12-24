@@ -4,6 +4,7 @@ import json
 import math
 import re
 import hashlib
+import shutil
 import uuid
 import struct
 import zlib
@@ -17,6 +18,15 @@ def quoted(value):
 def fingerprint(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def replay_copy(source, target, digest):
+    """Never use links or overwrite a previous replay, even on a retry."""
+    with source.open('rb') as src, target.open('xb') as dst:
+        shutil.copyfileobj(src, dst, 1024*1024)
+    if fingerprint(target) != digest:
+        raise RuntimeError('MF4 副本与原始校验值不符，禁止回放：'+str(source))
+    return target
 
 
 def valid_png(path):
@@ -91,12 +101,16 @@ def prepare(config_path, output):
         image = output / f'{key}.png'
         log = output / f'{key}.csv'
         script = output / f'{key}.cns'
+        digest = fingerprint(source)
+        folder = output / key
+        folder.mkdir()
+        replay = replay_copy(source, folder/source.name, digest)
         fit = 'rc = ExecuteMenuCommand("CM_FIT");\nif (rc != 0) { return; }' if template.get('fit') else ''
         body = f'''// Offline display only. No measurement or calibration commands.
 long rc, page;
 char pageName[256];
 double actualCursor;
-rc = ReplaceMeasurementFile({quoted(job['file_alias'])}, {quoted(source)}, 1);
+rc = ReplaceMeasurementFile({quoted(job['file_alias'])}, {quoted(replay)}, 1);
 if (rc != 0) {{ return; }}
 ShowWindowNumber({template['window_number']});
 Sleep(500);
@@ -116,7 +130,7 @@ Write("REPORT_BATCH_OK {run_id} {key} cursor=%f page=%d", actualCursor, page);
 ExportWriteWindow({quoted(log)}, 1, 1);
 '''
         script.write_text(body, encoding='gbk')
-        manifest['jobs'].append({**job, 'mf4': str(source), 'source_sha256': fingerprint(source),
+        manifest['jobs'].append({**job, 'mf4': str(source), 'source_sha256': digest, 'replay':str(replay),
                                  'script': str(script), 'image': str(image), 'log': str(log)})
     (output / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'Prepared {len(validated)} job(s): {output}')

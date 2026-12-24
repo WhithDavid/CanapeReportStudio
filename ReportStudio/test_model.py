@@ -37,6 +37,16 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn('report_item_id',job)
         self.assertNotIn('temperature_c',job['condition'])
 
+    def test_dual_and_fixed_template(self):
+        settings=dict(self.settings,export_axis='独立固定范围',axis_ranges='{"signal":[-10,9]}',
+                      signals=['signal'],difference='9')
+        job=model.build_case(settings)['jobs'][0]
+        self.assertEqual(job['segments'][0]['difference'],9)
+        self.assertEqual(job['display']['ranges']['signal'],[-10,9])
+        saved=model.preset_settings(settings)
+        self.assertNotIn('difference',saved)
+        self.assertEqual(saved['export_axis'],'独立固定范围')
+
     def test_pending_function_never_becomes_formal(self):
         case=model.build_case({**self.settings,'function':'防夹力','signals':['my_signal']})
         self.assertEqual(case['purpose'],'preview')

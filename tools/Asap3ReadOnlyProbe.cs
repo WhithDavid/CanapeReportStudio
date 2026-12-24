@@ -201,6 +201,14 @@ internal static class Asap3ReadOnlyProbe
                     return 1;
                 }
                 Console.WriteLine("MeasurementState=" + measurementState);
+                if (args.Length >= 2 && (measurementState != 0 ||
+                    !String.Equals(System.IO.Path.GetFullPath(args[0]).TrimEnd('\\','/'),
+                                   System.IO.Path.GetFullPath(directory.ToString()).TrimEnd('\\','/'),
+                                   StringComparison.OrdinalIgnoreCase)))
+                {
+                    Console.Error.WriteLine("Project mismatch or measurement active; script not submitted.");
+                    return 1;
+                }
                 string moduleName = "XCPsim";
                 if (args.Length >= 3 && args[2].StartsWith("--module=", StringComparison.OrdinalIgnoreCase))
                 {

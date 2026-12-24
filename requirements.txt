@@ -1,3 +1,5 @@
 asammdf==8.8.32
 numpy>=2,<3
 Pillow>=10,<13
+pefile>=2023.2.7
+python-docx>=1.1,<2

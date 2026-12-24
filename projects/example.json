@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "id": "Example",
+  "root": "Bench",
+  "suffixes": [
+    ""
+  ],
+  "window": {
+    "before": 0.5,
+    "after": 0.8,
+    "center_margin": 0.2
+  },
+  "display": {
+    "axis_mode": "common",
+    "paper_mm": [
+      320,
+      180
+    ],
+    "legend_width": 360
+  },
+  "views": {
+    "detail": {
+      "detector": "intervals",
+      "signals": [
+        "Position",
+        "Mode"
+      ],
+      "headings": [
+        "{cond} - {label}"
+      ]
+    }
+  }
+}

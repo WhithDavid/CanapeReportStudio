@@ -19,13 +19,15 @@ RATIOS = {'2:1 横向特写': [297,148.5], '16:9 横向': [297,167.0625],
 FUNCTIONS = {'手动预览（14信号样例）':'power_cycle', '防夹力':'antipinch',
              '手动开关门力':'manual_force', '悬停角度差':'holding', '恶意摔门':'slam',
              '空调开启下电动开关门':'hvac', '平顺性 / 开关门时间':'smoothness'}
+AXES={'公共 Axis 1':'common','独立自适应 (B)':'fit_above','独立固定范围':'fixed'}
 DEFAULTS = {'mf4':'', 'project':'', 'door':'DPOD',
+    'export_axis':'公共 Axis 1','axis_ranges':'{}','difference':'',
     'temperature_label':'待确认','temperature_value':'','slope_direction':'待确认',
     'slope_value':'','slope_unit':'待确认', 'function':'手动预览（14信号样例）',
     'start':'0','end':'10','cursor':'5','ratio':'2:1 横向特写','legend_width':'480',
     'save_directory':'','preview_mode':'公共 Axis 1'}
 
-PRESET_KEYS=('door','temperature_label','temperature_value','slope_direction',
+PRESET_KEYS=('door','temperature_label','temperature_value','slope_direction','export_axis','axis_ranges',
              'slope_value','slope_unit','ratio','legend_width','save_directory','preview_mode','signals')
 
 def preset_settings(settings):
@@ -91,6 +93,14 @@ def optional_number(value, name):
     return result
 
 
+def display_settings(settings):
+    ranges=json.loads(settings['axis_ranges'])
+    if not isinstance(ranges,dict):raise ValueError('坐标轴配置无效')
+    return {'axis_mode':AXES[settings['export_axis']],'ranges':ranges,'y_range':'auto',
+            'paper_mm':RATIOS[settings['ratio']], 'legend_width':int(settings['legend_width']),
+            'require_black_background':True}
+
+
 def build_case(settings):
     source=Path(settings['mf4']).expanduser().resolve()
     if not source.is_file() or source.suffix.lower()!='.mf4':
@@ -99,6 +109,8 @@ def build_case(settings):
     if not project.is_dir():
         raise ValueError('CANape 工程目录不存在')
     segment={'id':'detail', **{k:float(settings[k]) for k in ('start','end','cursor')}}
+    if settings.get('difference','').strip():
+        segment['difference']=float(settings['difference'])
     segment_values(segment)
     if settings['function'] not in FUNCTIONS or settings['ratio'] not in RATIOS:
         raise ValueError('未知功能或图片比例')
@@ -116,16 +128,14 @@ def build_case(settings):
     names=settings.get('signals',[])
     if not isinstance(names,list):
         raise ValueError('观测量列表无效')
-    display={'signals':names,'axis_mode':'common','y_range':'auto',
-        'paper_mm':RATIOS[settings['ratio']], 'legend_width':int(settings['legend_width']),
-        'require_black_background':True}
+    display=dict(display_settings(settings),signals=names)
     validate_profile(display)
     # A manually selected function is a label, not approval of its pending report specification.
     condition={'door':settings['door'],'temperature':settings['temperature_label'],
         'temperature_value_c':temperature,'slope_value':slope,'slope_unit':settings['slope_unit'],
         'slope_direction':settings['slope_direction'],'confirmation':'preview_only'}
     return {'purpose':'preview','project':str(project),
-        'probe':str(BACKEND/'tools/bin/Asap3ReadOnlyProbe.exe'),
+        'probe':__import__('environment_config').load()['bridge'],
         'jobs':[{'id':'gui_preview','mf4':str(source),'profile':'power_cycle',
             'requested_function':FUNCTIONS[settings['function']], 'condition':condition,
             'display':display,'segments':[segment],

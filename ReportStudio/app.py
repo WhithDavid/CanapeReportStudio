@@ -1,4 +1,4 @@
-"""CANape Report Studio v0.1 — native offline export frontend."""
+"""CANape Report Studio — native offline export frontend."""
 import json
 import os
 import queue
@@ -14,7 +14,8 @@ import model
 class Studio:
     def __init__(self, root):
         self.root=root
-        root.title('CANape 标定报告出图助手 v0.1 · 预览版')
+        version=(model.BACKEND/'VERSION').read_text().strip()
+        root.title('CANape 标定报告出图助手 v'+version)
         root.geometry('1320x900'); root.minsize(1100,760)
         self.queue=queue.Queue();self.busy=False;self.channels=[];self.signals=[]
         self.last_case=None;self.last_output=None;self.current_run=None;self.image_ref=None
@@ -28,11 +29,15 @@ class Studio:
         style.configure('Hint.TLabel',foreground='#546579')
         shell=ttk.Frame(root,padding=16);shell.pack(fill='both',expand=True)
         ttk.Label(shell,text='标定报告出图助手',style='Title.TLabel').pack(anchor='w')
-        ttk.Label(shell,text='离线 MF4 → 原生 CANape 图片    公共轴 · 黑底 · 无曲线编号    不启动测量 / 不写ECU',style='Hint.TLabel').pack(anchor='w',pady=(3,12))
+        ttk.Label(shell,text='离线 MF4 → 双游标原生出图 → Word 草稿    不启动测量 / 不写 ECU',style='Hint.TLabel').pack(anchor='w',pady=(3,12))
         self.tabs=ttk.Notebook(shell);self.tabs.pack(fill='both',expand=True)
         setup=ttk.Frame(self.tabs,padding=12);result=ttk.Frame(self.tabs,padding=12)
         self.tabs.add(setup,text='  工况与图片配置  ');self.tabs.add(result,text='  图片与运行日志  ')
         self.setup=setup;self.result=result
+        from batch_tab import BatchTab
+        self.batch=BatchTab(self)
+        import environment_config
+        environment_config.add_tab(self.tabs)
         setup.columnconfigure(0,weight=1);setup.columnconfigure(1,weight=2);setup.rowconfigure(0,weight=1)
         left=ttk.Frame(setup);left.grid(row=0,column=0,sticky='nsew',padx=(0,14))
         right=ttk.Frame(setup);right.grid(row=0,column=1,sticky='nsew')
@@ -96,10 +101,14 @@ class Studio:
         self.field(view,2,'测量线 / 秒','cursor')
         self.field(view,3,'图片比例','ratio',list(model.RATIOS))
         self.field(view,4,'图例宽度 / px','legend_width')
-        ttk.Label(view,text='所有信号共用Y轴；范围按选段数据计算。',style='Hint.TLabel').grid(row=5,column=0,columnspan=2,pady=5)
+        self.field(view,5,'第二游标 / 秒（可空）','difference')
 
     def build_signals(self,parent):
         parent.columnconfigure(0,weight=1);parent.rowconfigure(5,weight=1)
+        axes=ttk.Frame(parent);axes.grid(row=0,column=0,sticky='ew')
+        ttk.Label(axes,text='单张导出 Y 轴').pack(side='left')
+        ttk.Combobox(axes,textvariable=self.vars['export_axis'],values=list(model.AXES),state='readonly',width=20).pack(side='left',padx=8)
+        self.button(axes,'设置每条曲线范围',lambda:self.batch.ranges(False)).pack(side='left')
         self.notice=tk.StringVar()
         ttk.Label(parent,textvariable=self.notice,foreground='#9a5b00',wraplength=670).grid(row=1,column=0,sticky='w',pady=8)
         search=ttk.Frame(parent);search.grid(row=4,column=0,sticky='ew',pady=4)
@@ -167,6 +176,7 @@ class Studio:
             messagebox.showerror('配置已变化','文件或观测量已改变，或任务正在执行，请重新预览后选段。');return
         for key,value in [('start',start),('end',end),('cursor',cursor)]:
             self.vars[key].set(format(value,'.12g'))
+        self.vars['difference'].set('')
         self.status.set('预览选段已回填；可检查生成任务')
 
     def set_settings(self,settings):
@@ -319,13 +329,17 @@ class Studio:
         try:
             while True:
                 kind,payload=self.queue.get_nowait()
+                if kind=='batch_progress':
+                    self.batch.progress(payload);continue
                 if kind=='log':self.append_log(payload);continue
                 self.busy=False
                 for widget in self.widgets:widget.configure(state='normal')
                 if kind=='error':
                     self.status.set('失败，请查看提示');self.append_log(payload+'\n');messagebox.showerror('运行失败',payload);continue
                 action,data=payload
-                if action=='wave':
+                if action=='batch':
+                    self.batch.finish(*data)
+                elif action=='wave':
                     from wave_preview import WavePreview
                     path,names,(rows,bounds)=data
                     viewer=WavePreview(self.root,rows,bounds,lambda a,b,c:self.apply_wave_selection(path,names,a,b,c))
@@ -412,5 +426,8 @@ if __name__=='__main__':
             assert app.action_bar.winfo_rooty()+app.action_bar.winfo_height()<root.winfo_rooty()+root.winfo_height()
             assert app.action_bar.winfo_rooty()<app.tabs.winfo_rooty()
             assert app.template_panel.winfo_rooty()<app.signal_search_bar.winfo_rooty()<app.signal_boxes.winfo_rooty()
+            app.tabs.select(2);root.update()
+            assert app.batch.tree.winfo_ismapped() and app.batch.tree.winfo_height()>100
+            app.tabs.select(0);root.update()
         root.destroy();print('GUI_SMOKE_OK')
     else:root.mainloop()

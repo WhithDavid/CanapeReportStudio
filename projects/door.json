@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "id": "Door_PPOD",
+  "root": "PPOD",
+  "filters": [
+    "doorpoweropenclose",
+    "opendoor"
+  ],
+  "temperatures": {
+    "roomtemperature": 25,
+    "hightemperature": 80,
+    "lowtemperature": -40
+  },
+  "slopes": {
+    "lefttilt": "左倾",
+    "righttilt": "右倾",
+    "forwardtilt": "下坡",
+    "backwardtilt": "上坡",
+    "flatgroud": "平地",
+    "flatground": "平地"
+  },
+  "grades": [5, 10, 15, 20],
+  "suffixes": [
+    "._Copy1",
+    ""
+  ],
+  "window": {
+    "before": 1.204,
+    "after": 1.745,
+    "center_margin": 0.5
+  },
+  "display": {
+    "axis_mode": "fit_above",
+    "paper_mm": [297, 148.5],
+    "legend_width": 480
+  },
+  "views": {
+    "accuracy": {
+      "detector": "motion",
+      "signals": [
+        "VfHHM_AswHallPositionMCM_deg",
+        "VeSMM_DOPFcnStateOUP_enum"
+      ],
+      "state": "VeSMM_DOPFcnStateOUP_enum",
+      "position": "VfHHM_AswHallPositionMCM_deg",
+      "prior": [9],
+      "start": 2,
+      "via": [3],
+      "end": [4, 5],
+      "blue": "previous",
+      "targets": [10, 40, 60],
+      "tolerance": 3,
+      "hold": 0.3,
+      "max_gap": 0.05,
+      "max_start": 3,
+      "max_drift": 1,
+      "max_overshoot": 2,
+      "headings": [
+        "PPOD车门{label}电动开门精度测试数据：({cond})",
+        "PPOD车门{angle}°电动开门精度测试数据：({cond})"
+      ],
+      "labels": {
+        "10": "小角度"
+      }
+    },
+    "timing": {
+      "detector": "motion",
+      "signals": [
+        "VeSMM_DOPFcnStateOUP_enum",
+        "VfHHM_AswHallPositionMCM_deg",
+        "VfINP_IMUAgSpd_degps",
+        "VfMCM_TarSpd_NULL"
+      ],
+      "state": "VeSMM_DOPFcnStateOUP_enum",
+      "position": "VfHHM_AswHallPositionMCM_deg",
+      "prior": [9, 1],
+      "start": 2,
+      "via": [3],
+      "end": [4, 5],
+      "blue": "entry",
+      "targets": [10, 40, 60],
+      "tolerance": 3,
+      "hold": 0.3,
+      "max_gap": 0.05,
+      "max_start": 3,
+      "max_drift": 1,
+      "max_overshoot": 2,
+      "headings": [
+        "PPOD车门电动{angle}°开门运行速度（时间）测试数据：({cond})",
+        "PPOD车门{angle}°电动开门运行速度（时间）测试数据：({cond})"
+      ],
+      "labels": {}
+    }
+  }
+}

@@ -1,5 +1,6 @@
 """Reusable offline MF4 -> native CANape export. No measurement/ECU writes."""
 import argparse
+import os
 import configparser
 import json
 import math
@@ -8,9 +9,10 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from prepare import fingerprint, quoted, valid_png
+from prepare import fingerprint, quoted, valid_png, replay_copy
+from asap_session import Session
 from report_catalog import condition_key, validate_mapping
 
 ROOT = Path(__file__).resolve().parent
@@ -39,6 +41,8 @@ def segment_values(segment):
     start, end, cursor = (float(segment[k]) for k in ('start', 'end', 'cursor'))
     if not all(math.isfinite(v) for v in (start, end, cursor)) or not 0 <= start <= cursor <= end or start == end:
         raise ValueError('Require 0 <= start <= cursor <= end, start < end')
+    if segment.get('difference') is not None and not cursor < float(segment['difference']) <= end:
+        raise ValueError('第二根游标须在第一根之后，且不超过选段终点')
     return start, end, cursor
 
 
@@ -48,8 +52,15 @@ def validate_profile(profile):
     names = profile['signals']
     if not names or any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
         raise ValueError('Signal list must be nonempty and unique')
-    if profile.get('axis_mode', 'common') != 'common':
-        raise ValueError('Separate axes reserved, not implemented')
+    mode = profile.get('axis_mode', 'common')
+    if mode not in ('common', 'fit_above', 'fixed'):
+        raise ValueError('未知导出轴模式')
+    if mode == 'fixed':
+        for name in names:
+            pair = profile.get('ranges', {}).get(name)
+            if (not isinstance(pair, list) or len(pair) != 2 or
+                not all(type(x) in (int,float) and math.isfinite(x) for x in pair) or pair[0] >= pair[1]):
+                raise ValueError(f'{name}：请设置有效的 Y 轴上下限')
     if profile.get('selection_mode', 'manual') != 'manual':
         raise ValueError('Automatic event selection reserved, not implemented')
     width = profile.get('legend_width', 480)
@@ -120,15 +131,25 @@ def native_config(source, names, title, layout, segment, profile, limits, target
         'XLen': str(round((end-start)*1000)), 'MARKER_TIME_1': str(round(cursor*1e9)),
         'LegendPixWidth': str(width)})
     cfg['WINDOW_1_LEG_COLUMNS']['COL_0'] = f'31, {width}'
-    cfg['Y_COMMON_AXIS_1'].update(dict(zip(('YMin','YMax','YMin-Home','YMax-Home'), map(str,limits*2))))
+    mode = profile.get('axis_mode','common')
+    if segment.get('difference') is not None:
+        cfg['WINDOW_1']['MARKER_TIME_2'] = str(round(float(segment['difference'])*1e9))
+    if mode == 'common':
+        cfg['Y_COMMON_AXIS_1'].update(dict(zip(('YMin','YMax','YMin-Home','YMax-Home'), map(str,limits*2))))
+    else:
+        cfg.remove_section('Y_COMMON_AXIS_1')
+        cfg['Y_COMMON_AXIS_LIST']['Count'] = '0'
     for i, name in enumerate(names, 1):
         base, display = channels.get(name, default)
+        if mode != 'common':
+            display = {**display, 'YAxis_ID':'0', 'LockScaling':'0', 'ShowYAxis':'1'}
+        lo, hi = profile['ranges'][name] if mode == 'fixed' else limits
         cfg[f'MDF_OBJECT_{i}'] = {**base, 'ChannelName': name, 'OrginalFileName': str(source), 'FileID': 'FILE1'}
         palette=[65280,255,65535,16776960,16711935,33023,16744448,16777215,
                  32768,128,32896,8421376,8388736,16512,8388608,8454143]
         cfg[f'MDF_OBJECT_{i}_DISPLAY_1'] = {**display, 'Color':str(palette[(i-1)%len(palette)]), 'Index': str(len(names)-i),
-            'StoredFocused': str(int(i==1)), 'YMin': str(limits[0]), 'YMax': str(limits[1]),
-            'YMinHome': str(limits[0]), 'YMaxHome': str(limits[1])}
+            'StoredFocused': str(int(i==1)), 'YMin': str(lo), 'YMax': str(hi),
+            'YMinHome': str(lo), 'YMaxHome': str(hi)}
     printing = configparser.RawConfigParser(interpolation=None)
     printing.optionxform = str
     printing.read(ROOT / 'templates/no_indices.cna', encoding='utf-8')
@@ -136,6 +157,8 @@ def native_config(source, names, title, layout, segment, profile, limits, target
         if section.startswith('PRINT_LAYOUT_'):
             cfg[section] = dict(printing[section])
     cfg['PRINT_LAYOUT_0']['Name'] = layout
+    if profile.get('hide_title'):
+        cfg['PRINT_LAYOUT_0']['ShowWindowTitle'] = '0'
     if 'paper_mm' in profile:
         paper_width, paper_height = profile['paper_mm']
         cfg['PRINT_LAYOUT_0'].update({'PaperSize': '0', 'PaperOrientation': '2',
@@ -209,7 +232,8 @@ def prepare_case(case_path, output):
                 title = 'REPORT_'+manifest['run_id']+'_'+str(len(seen))
                 layout = 'LAYOUT_'+manifest['run_id']+'_'+str(len(seen))
                 cna = folder/'display.cna'
-                native_config(source, profile['signals'], title, layout, segment, profile, limits, cna)
+                # The native template must never refer to an original log.
+                native_config('replay.mf4', profile['signals'], title, layout, segment, profile, limits, cna)
                 manifest['jobs'].append({'id': key, 'mf4': str(source), 'source_sha256': digest,
                     'report_item_id': job.get('report_item_id'), 'profile_id':job['profile'],
                     'condition': job.get('condition', {}), 'report_slot': job.get('report_slot'),
@@ -219,6 +243,24 @@ def prepare_case(case_path, output):
     save_json(output/'case_snapshot.json', case)
     print(f'PREPARED {len(manifest["jobs"])} image(s): {output}')
     return output/'manifest.json'
+
+
+def stage_replay(job, attempt):
+    """Bind both FILE1 and the legend channels to the same per-attempt copy.
+
+    Rebind old generated CNAs as well: they contained absolute original paths.
+    The manifest still identifies the original and its SHA-256.
+    """
+    source = Path(job['mf4'])
+    replay = attempt/'replay.mf4'
+    cna = attempt/'display.cna'
+    template = Path(job['cna']).read_text(encoding='gbk')
+    rendered, count = re.subn(r'(?im)^OrginalFileName=.*$', lambda _: 'OrginalFileName='+str(replay), template)
+    if count != len(job['profile']['signals']) or str(source).casefold() in rendered.casefold():
+        raise RuntimeError('模板未能安全绑定 MF4 副本，请重新准备任务')
+    cna.write_text(rendered, encoding='gbk')
+    replay_copy(source, replay, job['source_sha256'])
+    return dict(job, mf4=str(replay), cna=str(cna))
 
 
 def make_script(job, attempt, initialize, token):
@@ -235,9 +277,18 @@ def make_script(job, attempt, initialize, token):
             body += check(f'ExecuteWindowMenuCommand({quoted(command)},{quoted(job["title"])},1)')
         body += f'Write("INITIALIZED {token}");\nExportWriteWindow({quoted(log)},1,1);\n'
     cursor = float(job['segment']['cursor'])
-    body += check('SetGlobalCursorMode(1)') + check(f'SetGlobalCursor({cursor})')
+    second = job['segment'].get('difference')
+    body += check('SetGlobalCursorMode(2)' if second is not None else 'SetGlobalCursorMode(1)')
+    body += check(f'SetGlobalCursor({cursor})')
+    if second is not None:
+        body += check(f'SetDifferenceCursor({float(second)},1)')
+    if job.get('profile',{}).get('axis_mode') == 'fit_above':
+        body += check(f'ExecuteWindowMenuCommand("CM_FIT_ABOVE",{quoted(job["title"])},1)')
     body += 'Sleep(500);\n' + check('GetGlobalCursor(actual)')
     body += f'if(abs(actual-{cursor})>0.001){{Write("FAILED {token} cursor");ExportWriteWindow({quoted(log)},1,1);return;}}\n'
+    if second is not None:
+        body += check('GetDifferenceCursor(actual)')
+        body += f'if(abs(actual-{float(second)})>0.001){{Write("FAILED {token} second cursor");ExportWriteWindow({quoted(log)},1,1);return;}}\n'
     body += check(f'ExportWindow({quoted(job["title"])},{quoted(image)},0,"PRINT_LAYOUT \'{job["layout"]}\'",1)')
     body += f'Write("EXPORTED {token}");\nExportWriteWindow({quoted(log)},1,1);\n'
     return body
@@ -259,6 +310,30 @@ def image_check(path, black_required=True):
                 'dark_ratio': round(dark, 4), 'size': list(rgb.size)}
 
 
+def replay_status(job, path):
+    """CANape may rewrite channel limits. If so, compare actual plotted data."""
+    from asammdf import MDF
+    import numpy as np
+    try:
+        if fingerprint(path) == job['source_sha256']:
+            return 'identical'
+        with MDF(Path(job['mf4'])) as source, MDF(path) as replay:
+            for name in job['profile']['signals']:
+                a, b = (m.get(name, raw=True).physical(ignore_value2text_conversions=True)
+                        for m in (source, replay))
+                if (a.unit != b.unit or not np.array_equal(a.timestamps, b.timestamps)
+                        or not np.array_equal(a.samples, b.samples, equal_nan=True)
+                        or not np.array_equal(a.invalidation_bits, b.invalidation_bits)):
+                    return 'signal_mismatch'
+        return 'signals_identical'
+    except PermissionError:
+        # No attempt to unlock a file in CANape. The preflight copy hash and
+        # postflight original hash are independent of this optional reread.
+        return 'locked_needs_review'
+    except Exception:
+        return 'invalid_replay'
+
+
 def check_attempt(job, state):
     attempt = Path(state['attempt'])
     log = attempt/'canape.csv'
@@ -266,7 +341,15 @@ def check_attempt(job, state):
     result = image_check(attempt/'image.png', job['profile'].get('require_black_background', True))
     result['export_marker'] = 'EXPORTED '+state['token'] in text
     result['source_unchanged'] = fingerprint(Path(job['mf4'])) == job['source_sha256']
+    if not result['source_unchanged']:
+        result['reason'] = 'original_mf4_changed'
+    elif not result['export_marker']:
+        result['reason'] = 'missing_export_marker'
     result['ok'] = result['ok'] and result['export_marker'] and result['source_unchanged']
+    if 'replay_check' in state:
+        result['replay_check'] = state['replay_check']
+        if state['replay_check'] in ('signal_mismatch', 'invalid_replay'):
+            result.update(ok=False, reason=state['replay_check'])
     return result
 
 
@@ -309,12 +392,30 @@ def exclusive_run():
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def probe(manifest, log, script=None):
+def probe(manifest, log, script=None, *, session):
+    mode = session.settings.get('transport', 'dll')
+    if mode == 'dll':
+        return session.probe(Path(manifest['project']).resolve(), log, script)
+    if mode != 'bridge':
+        raise RuntimeError('未知连接方式：'+mode)
+    return bridge_probe(manifest, log, script)
+
+
+def bridge_probe(manifest, log, script=None):
     command = [manifest['probe'], manifest['project']]
     if script:
         command.append(str(script))
     try:
-        result = subprocess.run(command, capture_output=True, timeout=55)
+        import environment_config
+        config=environment_config.load()
+        env=dict(os.environ)
+        if config['api']:
+            env['CANAPE_API_DIR']=str(Path(config['api']).parent)
+        elif not env.get('CANAPE_API_DIR'):
+            candidates=environment_config.detect()
+            if len(candidates)==1:
+                env['CANAPE_API_DIR']=str(Path(candidates[0]).parent)
+        result = subprocess.run(command, capture_output=True, timeout=55, env=env)
     except subprocess.TimeoutExpired as error:
         log.write_bytes((error.stdout or b'')+(error.stderr or b'')+b'\nPROBE_TIMEOUT')
         raise RuntimeError('Connection timed out; confirm ASAP3 Active and close setting dialogs. No automatic retry.') from error
@@ -328,7 +429,29 @@ def probe(manifest, log, script=None):
     return text
 
 
-def run_case(manifest_path, repeat=False):
+@contextmanager
+def export_session():
+    # A file still loaded by CANape may only unlock after the next FILE1 switch.
+    session = Session()
+    session.replays = []
+    try:
+        with session:
+            yield session
+    finally:
+        cleanup_replays(session)
+
+
+def cleanup_replays(session):
+    retained = []
+    for path in session.replays:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            retained.append(path)
+    session.replays = retained
+
+
+def run_case(manifest_path, repeat=False, *, session=None):
     manifest_path = Path(manifest_path).resolve()
     manifest = read_json(manifest_path)
     if manifest.get('purpose') == 'report':
@@ -338,7 +461,7 @@ def run_case(manifest_path, repeat=False):
         catalog = read_json(catalog_path)
         for job in manifest['jobs']:
             validate_mapping(job,job['profile'],catalog)
-    with exclusive_run():
+    with exclusive_run(), (nullcontext(session) if session is not None else export_session()) as session:
         verified_sources = set()
         for job in manifest['jobs']:
             source = Path(job['mf4'])
@@ -369,14 +492,21 @@ def run_case(manifest_path, repeat=False):
             attempt = folder/('attempt_'+token[:12])
             attempt.mkdir()
             # Preflight occurs before reserving initialization; connection failures are safe to retry.
-            probe(manifest, attempt/'preflight.txt')
+            probe(manifest, attempt/'preflight.txt', session=session)
             initialize = not state.get('initialized', False)
             script = attempt/'render.cns'
-            script.write_text(make_script(job, attempt, initialize, token), encoding='gbk')
-            state.update(attempt=str(attempt), token=token, initialization_pending=initialize,
-                         execution_pending=True, status='SUBMITTING')
-            save_json(state_path, state)
-            probe(manifest, attempt/'submission.txt', script)
+            runtime = stage_replay(job, attempt)
+            state.pop('replay_check', None)
+            try:
+                script.write_text(make_script(runtime, attempt, initialize, token), encoding='gbk')
+                state.update(attempt=str(attempt), token=token, initialization_pending=initialize,
+                             execution_pending=True, status='SUBMITTING', replay=runtime['mf4'],
+                             transport=session.settings['transport'])
+                save_json(state_path, state)
+            except Exception:
+                session.replays.append(Path(runtime['mf4']))
+                raise
+            probe(manifest, attempt/'submission.txt', script, session=session)
             deadline = time.monotonic()+30
             log = attempt/'canape.csv'
             text = ''
@@ -388,13 +518,26 @@ def run_case(manifest_path, repeat=False):
             if 'INITIALIZED '+token in text:
                 state.update(initialized=True, initialization_pending=False)
             state['execution_pending'] = not any(marker+token in text for marker in ('EXPORTED ','FAILED '))
+            if not state['execution_pending']:
+                replay = Path(runtime['mf4'])
+                if 'EXPORTED '+token in text:
+                    state['replay_check'] = replay_status(job, replay)
+                if state.get('replay_check') not in ('signal_mismatch', 'invalid_replay'):
+                    session.replays.append(replay)
+                cleanup_replays(session)
             result = check_attempt(job, state)
             state['status'] = 'API_OUTPUT_OK_NEEDS_VISUAL_REVIEW' if result['ok'] else 'FAILED'
             save_json(attempt/'verification.json', result)
             save_json(state_path, state)
             print(job['id']+': '+state['status']+' '+str(attempt/'image.png'))
+            if state['execution_pending'] or state['initialization_pending']:
+                raise RuntimeError('脚本结果不确定，保留现场，请检查 '+str(log))
+            if not result['source_unchanged']:
+                raise RuntimeError('原始 MF4 已变化，已停止：'+str(source))
+            if state.get('replay_check') in ('signal_mismatch', 'invalid_replay'):
+                raise RuntimeError('回放副本信号不符或不可解析，保留副本并停止：'+runtime['mf4'])
             if not result['ok']:
-                raise RuntimeError('Output rejected; inspect verification.json. No blind retry.')
+                raise RuntimeError('Output rejected: '+result['reason']+'; inspect verification.json. No blind retry.')
         verify_case(manifest_path)
 
 
